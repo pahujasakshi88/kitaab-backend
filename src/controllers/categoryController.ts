@@ -179,6 +179,7 @@ if (req.file) update.image = await saveImage(req.file);
         .status(409)
         .json({ message: "A category with this name or slug already exists" });
     }
+        console.error("updateCategory failed:", err);
     res.status(500).json({ message: "Failed to update category" });
   }
 };
