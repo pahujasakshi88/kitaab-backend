@@ -18,9 +18,19 @@ import reviewRoutes from "./routes/reviewRoutes";
 import settingsRoutes from "./routes/settingsRoutes";
 import notificationRoutes from "./routes/notificationRoutes";
 import readingRoutes from "./routes/readingRoutes";
-import { expireUnpaidOnlineOrders } from "./controllers/orderController";
+import {
+  expireUnpaidOnlineOrders,
+  razorpayWebhook,
+} from "./controllers/orderController";
 dotenv.config();
-
+// Zaruri settings nahi hain to server shuru hi na ho
+const missingEnv = ["MONGODB_URI", "JWT_SECRET"].filter(
+  (k) => !process.env[k],
+);
+if (missingEnv.length > 0) {
+  console.error(`Missing required .env values: ${missingEnv.join(", ")}`);
+  process.exit(1);
+}
 const app = express();
 app.set("trust proxy", 1); // hosting ke peeche sahi IP ke liye (rate limiter)
 // CLIENT_URL mein ek ya zyada frontend URLs (comma se alag)
@@ -39,7 +49,25 @@ app.use(
     credentials: true,
   }),
 );
+// CSRF se bachav: cookie wali request sirf apni frontend se aani chahiye
+app.use((req: Request, res: Response, next: NextFunction) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.headers.origin;
+  if (origin && !allowedOrigins.includes(origin.replace(/\/$/, ""))) {
+    return res.status(403).json({ message: "Origin not allowed" });
+  }
+  next();
+});
+
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
+// Razorpay webhook: signature ke liye RAW body chahiye, isliye express.json() se PEHLE
+app.post(
+  "/api/orders/webhook",
+  express.raw({ type: "application/json" }),
+  razorpayWebhook,
+);
+
 app.use(express.json());
 
 app.use(cookieParser());

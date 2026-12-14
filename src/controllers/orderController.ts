@@ -8,6 +8,7 @@ import redisClient from "../config/redis";
 import { notifyAdmin, notifyUser } from "../utils/notify";
 import crypto from "crypto";
 import { deliveryFeeFor } from "../utils/delivery";
+import User from "../models/User";
 // kaun sa status kahan jaa sakta hai
 const NEXT: Record<OrderStatus, OrderStatus[]> = {
   placed: ["confirmed", "cancelled"],
@@ -359,6 +360,7 @@ export const getAllOrders = async (req: Request, res: Response) => {
     const total = await Order.countDocuments(filter);
     const orders = await Order.find(filter)
       .populate("user", "name email")
+      .populate("deliveryBoy", "name phone")
       .sort({ createdAt: -1 })
       .skip((pageNumber - 1) * limitNumber)
       .limit(limitNumber);
@@ -383,8 +385,9 @@ export const getOrderByIdAdmin = async (req: Request, res: Response) => {
     if (!mongoose.isValidObjectId(id)) {
       return res.status(400).json({ message: "Invalid order ID" });
     }
-    const order = await Order.findById(id).populate("user", "name email");
-    if (!order) return res.status(404).json({ message: "Order not found" });
+    const order = await Order.findById(id)
+      .populate("user", "name email")
+      .populate("deliveryBoy", "name phone");    if (!order) return res.status(404).json({ message: "Order not found" });
     return res.status(200).json({ order });
   } catch (error) {
     console.error("Get order admin error:", error);
@@ -412,12 +415,34 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
         message: `Cannot change status from ${current.status} to ${status}`,
       });
     }
+    // shipped karne se pehle delivery boy assign hona chahiye
+    if (status === "shipped" && !current.deliveryBoy) {
+      return res
+        .status(400)
+        .json({ message: "Assign a delivery boy before shipping this order" });
+    }
+    // online order jab tak paid na ho, usse aage nahi badha sakte
+    if (
+      current.paymentMethod === "online" &&
+      current.paymentStatus !== "paid" &&
+      status !== "cancelled"
+    ) {
+      return res.status(400).json({
+        message: "Online payment for this order is not completed yet",
+      });
+    }
 
     // purane status par hi update, do admin ek saath karein to ek hi jeete
     const order = await Order.findOneAndUpdate(
       { _id: id, status: current.status },
       {
-        $set: { status },
+        $set: {
+          status,
+          // COD ka paisa delivery par milta hai
+          ...(status === "delivered" && current.paymentMethod === "cod"
+            ? { paymentStatus: "paid" }
+            : {}),
+        },
         $push: { statusHistory: { status, at: new Date() } },
       },
       { new: true },
@@ -430,16 +455,34 @@ export const updateOrderStatus = async (req: Request, res: Response) => {
     }
 
     if (status === "cancelled") await restoreStock(order.items);
-const msg = STATUS_MESSAGE[status];
-if (msg) {
-  await notifyUser((order.user as any)._id, {
-    type: status === "cancelled" ? "order_cancelled" : "order_status",
-    title: msg.title,
-    message: msg.text(order.orderNumber),
-    link: `/dashboard/orders/${order._id}`,
-  });
-}
-    return res.status(200).json({ message: "Status updated", order });
+    // paid online order cancel hua to refund Razorpay dashboard se karna padega
+    const refundNeeded =
+      status === "cancelled" && order.paymentStatus === "paid";
+    if (refundNeeded) {
+      await notifyAdmin({
+        type: "order_cancelled",
+        title: "Refund needed",
+        message: `Order #${order.orderNumber} was paid online (${order.razorpayPaymentId}) and then cancelled. Refund ₹${order.total} from the Razorpay dashboard.`,
+        link: `/admin/orders/${order._id}`,
+      });
+    }
+
+    const msg = STATUS_MESSAGE[status];
+    if (msg) {
+      await notifyUser((order.user as any)._id, {
+        type: status === "cancelled" ? "order_cancelled" : "order_status",
+        title: msg.title,
+        message: msg.text(order.orderNumber),
+        link: `/dashboard/orders/${order._id}`,
+      });
+    }
+    return res.status(200).json({
+      message: refundNeeded
+        ? "Status updated. This order was paid online, please refund it from the Razorpay dashboard."
+        : "Status updated",
+      refundNeeded,
+      order,
+    });
   } catch (error) {
     console.error("Update order status error:", error);
     return res.status(500).json({ message: "Server error" });
@@ -571,4 +614,224 @@ export const expireUnpaidOnlineOrders = async (): Promise<number> => {
     expired += 1;
   }
   return expired;
+};
+
+// =========================================
+// RAZORPAY WEBHOOK (payment.captured)
+// User payment karke browser band kar de, tab bhi payment record ho jaye
+// =========================================
+export const razorpayWebhook = async (req: Request, res: Response) => {
+  try {
+    const secret = process.env.RAZORPAY_WEBHOOK_SECRET;
+    if (!secret) {
+      console.error("RAZORPAY_WEBHOOK_SECRET missing in .env");
+      return res.status(500).json({ message: "Webhook not configured" });
+    }
+
+    const raw = req.body as Buffer;
+    const given = String(req.headers["x-razorpay-signature"] || "");
+    if (!Buffer.isBuffer(raw) || !given) {
+      return res.status(400).json({ message: "Bad request" });
+    }
+
+    const expected = crypto
+      .createHmac("sha256", secret)
+      .update(raw)
+      .digest("hex");
+    const valid =
+      expected.length === given.length &&
+      crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(given));
+    if (!valid) return res.status(400).json({ message: "Invalid signature" });
+
+    const event = JSON.parse(raw.toString("utf8"));
+    if (event?.event !== "payment.captured") {
+      return res.status(200).json({ received: true });
+    }
+
+    const payment = event?.payload?.payment?.entity;
+    const razorpayOrderId = payment?.order_id;
+    const razorpayPaymentId = payment?.id;
+    if (!razorpayOrderId || !razorpayPaymentId) {
+      return res.status(200).json({ received: true });
+    }
+
+    // verifyPayment pehle chal chuka ho to ye match nahi karega
+    const order = await Order.findOneAndUpdate(
+      {
+        razorpayOrderId,
+        paymentStatus: "pending",
+        status: { $in: ["placed", "confirmed"] },
+      },
+      { $set: { paymentStatus: "paid", razorpayPaymentId } },
+      { new: true },
+    );
+
+    if (order) {
+      await notifyAdmin({
+        type: "order_placed",
+        title: "New order placed",
+        message: `Order #${order.orderNumber} · ₹${order.total} (Paid online)`,
+        link: `/admin/orders/${order._id}`,
+      });
+      if (order.fromCart) {
+        await Cart.updateOne({ user: order.user }, { $set: { items: [] } });
+      }
+      await redisClient.del("admin:books");
+      return res.status(200).json({ received: true });
+    }
+
+    // order pehle hi expire ho chuka tha par paisa kat gaya -> admin ko refund alert
+    const expired = await Order.findOne({
+      razorpayOrderId,
+      status: "cancelled",
+      paymentStatus: "pending",
+    }).select("orderNumber total");
+    if (expired) {
+      console.error(
+        `Payment ${razorpayPaymentId} captured for expired order ${expired.orderNumber} - refund needed`,
+      );
+      await notifyAdmin({
+        type: "order_cancelled",
+        title: "Refund needed",
+        message: `Payment ${razorpayPaymentId} arrived after order #${expired.orderNumber} expired. Refund ₹${expired.total} from the Razorpay dashboard.`,
+        link: `/admin/orders/${expired._id}`,
+      });
+    }
+    return res.status(200).json({ received: true });
+  } catch (error) {
+    console.error("Razorpay webhook error:", error);
+    return res.status(500).json({ message: "Webhook failed" });
+  }
+};// ADMIN - DELIVERY BOY ASSIGN
+export const assignDeliveryBoy = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    const { deliveryBoyId } = req.body as { deliveryBoyId?: string | null };
+
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    // null / khali = assign hatao
+    if (!deliveryBoyId) {
+      const cleared = await Order.findOneAndUpdate(
+        { _id: id, status: { $in: ["placed", "confirmed"] } },
+        { $unset: { deliveryBoy: 1, assignedAt: 1 } },
+        { new: true },
+      ).populate("deliveryBoy", "name phone");
+      if (!cleared) {
+        return res
+          .status(400)
+          .json({ message: "Delivery boy can no longer be removed" });
+      }
+      return res.status(200).json({ message: "Delivery boy removed", order: cleared });
+    }
+
+    if (!mongoose.isValidObjectId(deliveryBoyId)) {
+      return res.status(400).json({ message: "Invalid delivery boy" });
+    }
+    const boy = await User.findOne({
+      _id: deliveryBoyId,
+      role: "deliveryBoy",
+      status: "active",
+    }).select("_id");
+    if (!boy) {
+      return res.status(404).json({ message: "Delivery boy not found" });
+    }
+
+    const order = await Order.findOneAndUpdate(
+      { _id: id, status: { $in: ["placed", "confirmed", "shipped"] } },
+      { $set: { deliveryBoy: boy._id, assignedAt: new Date() } },
+      { new: true },
+    ).populate("deliveryBoy", "name phone");
+
+    if (!order) {
+      return res
+        .status(400)
+        .json({ message: "This order can no longer be assigned" });
+    }
+    return res.status(200).json({ message: "Delivery boy assigned", order });
+  } catch (error) {
+    console.error("Assign delivery boy error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
+
+// DELIVERY BOY - MERE ORDERS (?tab=active | done)
+export const getMyDeliveries = async (req: Request, res: Response) => {
+  try {
+    const tab = req.query.tab === "done" ? "done" : "active";
+    const orders = await Order.find({
+      deliveryBoy: (req as any).userId,
+      status: tab === "done" ? "delivered" : "shipped",
+    })
+      .select(
+        "orderNumber items.title items.quantity items.image address total paymentMethod paymentStatus status assignedAt updatedAt",
+      )
+      .sort(tab === "done" ? { updatedAt: -1 } : { assignedAt: 1 })
+      .limit(100);
+
+    return res.status(200).json({ orders });
+  } catch (error) {
+    console.error("Get my deliveries error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
+
+// DELIVERY BOY - DELIVERED MARK KARNA
+export const markDelivered = async (req: Request, res: Response) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      return res.status(400).json({ message: "Invalid order ID" });
+    }
+
+    const current = await Order.findOne({
+      _id: id,
+      deliveryBoy: (req as any).userId,
+    });
+    if (!current) return res.status(404).json({ message: "Order not found" });
+    if (current.status !== "shipped") {
+      return res
+        .status(400)
+        .json({ message: "Only shipped orders can be marked as delivered" });
+    }
+
+    const order = await Order.findOneAndUpdate(
+      { _id: id, status: "shipped", deliveryBoy: (req as any).userId },
+      {
+        $set: {
+          status: "delivered",
+          // COD ka paisa delivery par milta hai
+          ...(current.paymentMethod === "cod" ? { paymentStatus: "paid" } : {}),
+        },
+        $push: { statusHistory: { status: "delivered", at: new Date() } },
+      },
+      { new: true },
+    );
+    if (!order) {
+      return res
+        .status(409)
+        .json({ message: "Order was just updated. Please refresh." });
+    }
+
+    const msg = STATUS_MESSAGE.delivered!;
+    await notifyUser(order.user, {
+      type: "order_status",
+      title: msg.title,
+      message: msg.text(order.orderNumber),
+      link: `/dashboard/orders/${order._id}`,
+    });
+    await notifyAdmin({
+      type: "order_status",
+      title: "Order delivered",
+      message: `Order #${order.orderNumber} was delivered.`,
+      link: `/admin/orders/${order._id}`,
+    });
+
+    return res.status(200).json({ message: "Marked as delivered", order });
+  } catch (error) {
+    console.error("Mark delivered error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
 };

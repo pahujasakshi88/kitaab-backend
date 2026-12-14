@@ -7,6 +7,7 @@ import { notifyAdmin } from "../utils/notify";
 import crypto from "crypto";
 import { sendEmail } from "../utils/sendEmail";
 const isProd = process.env.NODE_ENV === "production";
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export const cookieOptions = {
   httpOnly: true,
@@ -28,12 +29,25 @@ const formatUser = (user: any) => ({
 // Register
 export const registerUser = async (req: Request, res: Response) => {
   try {
-    const { name, email, password } = req.body;
+    // String() se object/operator wali value query mein nahi ja sakti
+    const name = String(req.body?.name ?? "").trim();
+    const email = String(req.body?.email ?? "")
+      .trim()
+      .toLowerCase();
+    const password = String(req.body?.password ?? "");
 
     if (!name || !email || !password) {
       return res
         .status(400)
         .json({ message: "Name, email and password are required" });
+    }
+    if (!EMAIL_RE.test(email)) {
+      return res.status(400).json({ message: "Please enter a valid email" });
+    }
+    if (password.length < 6) {
+      return res
+        .status(400)
+        .json({ message: "Password must be at least 6 characters" });
     }
 
     const existingUser = await User.findOne({ email });
@@ -73,8 +87,11 @@ export const registerUser = async (req: Request, res: Response) => {
 // Login
 export const loginUser = async (req: Request, res: Response) => {
   try {
-    const { email, password } = req.body;
-
+    const email = String(req.body?.email ?? "")
+      .trim()
+      .toLowerCase();
+    const password = String(req.body?.password ?? "");
+    
     if (!email || !password) {
       return res
         .status(400)

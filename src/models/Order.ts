@@ -38,6 +38,8 @@ export interface IOrder extends Document {
   razorpayPaymentId?: string;
   fromCart: boolean;
   status: OrderStatus;
+  deliveryBoy?: mongoose.Types.ObjectId;
+  assignedAt?: Date;
   statusHistory: { status: OrderStatus; at: Date }[];
 }
 
@@ -88,6 +90,8 @@ const orderSchema = new Schema<IOrder>(
       default: "placed",
       index: true,
     },
+    deliveryBoy: { type: Schema.Types.ObjectId, ref: "User", index: true },
+    assignedAt: { type: Date },
     statusHistory: [
       {
         _id: false,

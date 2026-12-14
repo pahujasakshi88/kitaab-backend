@@ -15,4 +15,4 @@ export const allowRoles =
 
 export const adminOnly = allowRoles("admin");
 export const userOnly = allowRoles("user");
-// baad mein: export const deliveryOnly = allowRoles("deliveryBoy");
+ export const deliveryOnly = allowRoles("deliveryBoy");

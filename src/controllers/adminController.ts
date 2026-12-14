@@ -6,6 +6,7 @@ import Category from "../models/Category";
 import redisClient from "../config/redis";
 import Order from "../models/Order";
 import { notifyAllUsers } from "../utils/notify";
+import bcrypt from "bcryptjs";
 // Dashboard stats
 const pctChange = (current: number, previous: number) => {
   if (previous === 0) return current > 0 ? 100 : 0;
@@ -475,6 +476,66 @@ export const sendPromotion = async (req: Request, res: Response) => {
       .json({ message: `Promotion sent to ${sent} users`, sent });
   } catch (error) {
     console.error("Send promotion error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
+// DELIVERY BOYS (admin banata aur dekhta hai)
+export const getDeliveryBoys = async (_req: Request, res: Response) => {
+  try {
+    const deliveryBoys = await User.find({ role: "deliveryBoy" })
+      .select("name email phone status createdAt")
+      .sort({ name: 1 });
+    return res.status(200).json({ deliveryBoys });
+  } catch (error) {
+    console.error("Get delivery boys error:", error);
+    return res.status(500).json({ message: "Server error" });
+  }
+};
+
+export const createDeliveryBoy = async (req: Request, res: Response) => {
+  try {
+    const name = String(req.body?.name ?? "").trim();
+    const email = String(req.body?.email ?? "").trim().toLowerCase();
+    const phone = String(req.body?.phone ?? "").trim();
+    const password = String(req.body?.password ?? "");
+
+    if (!name || !email || !password) {
+      return res
+        .status(400)
+        .json({ message: "Name, email and password are required" });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ message: "Please enter a valid email" });
+    }
+    if (password.length < 6) {
+      return res
+        .status(400)
+        .json({ message: "Password must be at least 6 characters" });
+    }
+    if (await User.findOne({ email })) {
+      return res.status(409).json({ message: "User already exists" });
+    }
+
+    const user = await User.create({
+      name,
+      email,
+      phone,
+      password: await bcrypt.hash(password, 10),
+      role: "deliveryBoy",
+    });
+
+    return res.status(201).json({
+      message: "Delivery boy created",
+      deliveryBoy: {
+        _id: user._id,
+        name: user.name,
+        email: user.email,
+        phone: user.phone,
+        status: user.status,
+      },
+    });
+  } catch (error) {
+    console.error("Create delivery boy error:", error);
     return res.status(500).json({ message: "Server error" });
   }
 };

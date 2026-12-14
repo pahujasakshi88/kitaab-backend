@@ -8,6 +8,8 @@ import {
   updateUserStatus,
   deleteUser,
   sendPromotion,
+  getDeliveryBoys,
+  createDeliveryBoy,
 } from "../controllers/adminController";
 
 import { authMiddleware } from "../middleware/authMiddleware";
@@ -17,6 +19,8 @@ const router = express.Router();
 
 router.post("/promotions", authMiddleware, adminOnly, sendPromotion);
 router.get("/stats", authMiddleware, adminOnly, getStats);
+router.get("/delivery-boys", authMiddleware, adminOnly, getDeliveryBoys);
+router.post("/delivery-boys", authMiddleware, adminOnly, createDeliveryBoy);
 router.get("/analytics", authMiddleware, adminOnly, getAnalytics);
 router.get("/users", authMiddleware, adminOnly, getAllUsers);
 router.get("/users/:id", authMiddleware, adminOnly, getUserById);
